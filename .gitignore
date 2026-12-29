@@ -1,0 +1,9 @@
+# book files stay local (large + copyrighted)
+inbox/*
+output/*
+processed/*
+!inbox/.gitkeep
+!output/.gitkeep
+!processed/.gitkeep
+__pycache__/
+.DS_Store

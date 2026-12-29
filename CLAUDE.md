@@ -15,6 +15,7 @@ Send to Kindle takes the EPUB directly). **Do not produce AZW3** unless asked.
 | `tools/pdf2html.py` | the converter (PyMuPDF) — rebuilds paragraphs, headings, chapters, footnotes |
 | `tools/process.py` | pipeline for one PDF: name → convert → EPUB → validate → `report.md` (`--done` moves the PDF) |
 | `tools/validate_epub.py` | structural EPUB checks (XML, links, footnote anchors, manifest, metadata) |
+| `.claude-plugin/`, `skills/convert/` | the installable Claude Code plugin (portable skill using `process.py --out-dir`) — keep it in sync with workflow changes here |
 
 Requirements: `python3` with `pymupdf`; Calibre at `/Applications/calibre.app` (provides `ebook-convert`).
 
@@ -60,7 +61,8 @@ Requirements: `python3` with `pymupdf`; Calibre at `/Applications/calibre.app` (
 
 ## Known limitations / where to look in pdf2html.py
 
-- Two-column body text, tables, sidebars and vector charts don't reflow well — say so in the summary.
+- Two-column body text and sidebars don't reflow well; vector figures/tables become images
+  (`add_vector_figures`); display equations become text fragments — say so in the summary.
 - Running-head removal: `remove_running_heads` (repeated margin lines, page numbers, "x preface").
 - Paragraph splitting & hanging indents: `segment`. Headings, footnotes, drop caps, outline: `classify`,
   `apply_outline`. Footnote linking: `link_notes`. Cross-page joins & chapter-end notes: `stitch`.

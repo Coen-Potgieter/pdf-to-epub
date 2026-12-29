@@ -13,6 +13,8 @@ Usage:
                                                          # anything after -- goes to pdf2html.py
   python3 tools/process.py inbox/book.pdf --done         # move the PDF to processed/ afterwards
   python3 tools/process.py inbox/book.pdf --title "X" --author "Y"
+  python3 tools/process.py ~/Books/book.pdf --out-dir ~/Books   # output somewhere else
+  python3 tools/process.py --check                       # are PyMuPDF and Calibre installed?
 """
 from __future__ import annotations
 
@@ -28,7 +30,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 sys.path.insert(0, TOOLS)
 
-import fitz  # noqa: E402
+try:
+    import fitz  # noqa: E402
+except ImportError:
+    sys.exit("PyMuPDF is required: python3 -m pip install pymupdf")
 from validate_epub import validate  # noqa: E402
 
 JUNK = re.compile(r"\s*[\(\[][^)\]]*(z-lib|1lib|libgen|z-library|annas|\.sk|\.org|\.com)[^)\]]*[\)\]]", re.I)
@@ -38,7 +43,9 @@ def book_name(pdf, title=None, author=None):
     meta = fitz.open(pdf).metadata or {}
     title = (title or meta.get("title") or "").strip()
     author = (author or meta.get("author") or "").strip()
-    if not title or title.lower() in ("untitled", "microsoft word"):
+    # "Microsoft Word - draft3.doc" and similar are authoring-tool noise, not a title
+    if (not title or title.lower() in ("untitled", "microsoft word")
+            or re.match(r"(microsoft \w+|untitled)\b.*|.*\.(docx?|rtf|odt|indd|tex|pages)$", title, re.I)):
         title = JUNK.sub("", os.path.splitext(os.path.basename(pdf))[0]).strip()
     name = f"{title} - {author}" if author and author.lower() not in title.lower() else title
     name = re.sub(r'[\\/:*?"<>|]+', " ", name)
@@ -88,20 +95,38 @@ def main():
         i = argv.index("--")
         argv, extra = argv[:i], argv[i + 1:]
     ap = argparse.ArgumentParser(description="Convert one PDF from the inbox into a checked EPUB.")
-    ap.add_argument("pdf")
+    ap.add_argument("pdf", nargs="?")
+    ap.add_argument("--out-dir", help="folder to put <Book>/ in (default: output/ in this repo)")
+    ap.add_argument("--check", action="store_true", help="only check that the requirements are installed")
     ap.add_argument("--title")
     ap.add_argument("--author")
     ap.add_argument("--name", help="override the output folder / file name")
     ap.add_argument("--done", action="store_true", help="move the PDF to processed/ when finished")
     args = ap.parse_args(argv)
 
+    from pdf2html import find_ebook_convert
+    if args.check:
+        exe = find_ebook_convert()
+        print(f"PyMuPDF: {fitz.VersionBind}")
+        print(f"Calibre ebook-convert: {exe or 'NOT FOUND - install Calibre from https://calibre-ebook.com'}")
+        sys.exit(0 if exe else 1)
+    if not args.pdf:
+        ap.error("give a PDF (or --check)")
+    if not find_ebook_convert():
+        sys.exit("Calibre's ebook-convert not found: install Calibre from https://calibre-ebook.com")
+
     pdf = os.path.abspath(args.pdf)
     name, title, author = book_name(pdf, args.title, args.author)
     name = args.name or name
-    outdir = os.path.join(ROOT, "output", name)
+    outdir = os.path.join(os.path.abspath(os.path.expanduser(args.out_dir)) if args.out_dir
+                          else os.path.join(ROOT, "output"), name)
     if os.path.isdir(outdir):
-        shutil.rmtree(outdir)          # re-runs start clean
-    os.makedirs(outdir)
+        # re-runs start clean - but only wipe a folder this script made (it has our report.md)
+        if os.path.exists(os.path.join(outdir, "report.md")):
+            shutil.rmtree(outdir)
+        elif os.listdir(outdir):
+            sys.exit(f"{outdir} already exists and wasn't made by this tool; use --name or --out-dir")
+    os.makedirs(outdir, exist_ok=True)
     html_out = os.path.join(outdir, name + ".html")
 
     cmd = [sys.executable, os.path.join(TOOLS, "pdf2html.py"), pdf, "-o", html_out, "--epub", "--debug"]

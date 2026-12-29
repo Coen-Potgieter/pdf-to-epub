@@ -258,17 +258,23 @@ def add_vector_figures(page, items):
         if r.width < 40 or r.height < 30 or r.width * r.height > 0.7 * area:
             continue
         paths = sum(1 for d in drawings if fitz.Rect(d["rect"]).intersects(r))
-        if paths < 2:
-            continue
         # a box around running text (sidebar, framed quote) keeps its text: count real words inside
         inside = [l for k, v in items if k == "text" for l in v
                   if fitz.Rect(l.x0, l.y0, l.x1, l.y1).intersects(r)]
         words = sum(len(l.text.split()) for l in inside if len(l.text.split()) > 4)
-        if words > 25:
+        if words > 25 or (paths < 2 and any(len(l.text.split()) >= 3 for l in inside)):
             continue
-        # pull in labels that sit on or just beside the drawing
-        for l in inside:
-            r |= fitz.Rect(l.x0, l.y0, l.x1, l.y1)
+        # pull in labels on the drawing, and short ones ("A", "B′") just outside its edges
+        near = r + (-12, -12, 12, 12)
+        for k, v in items:
+            if k != "text":
+                continue
+            for l in v:
+                lr = fitz.Rect(l.x0, l.y0, l.x1, l.y1)
+                toks = l.text.split()
+                label = 0 < len(toks) <= 8 and all(len(t) <= 3 for t in toks)
+                if lr.intersects(r) or (lr.intersects(near) and label):
+                    r |= lr
         regions.append(r + (-3, -3, 3, 3))
     if not regions:
         return items

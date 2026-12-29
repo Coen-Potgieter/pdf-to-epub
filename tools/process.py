@@ -174,6 +174,10 @@ def main():
     name = safe_name(args.name) if args.name else name
     base = os.path.abspath(os.path.expanduser(args.out_dir)) if args.out_dir else os.path.join(ROOT, "output")
     outdir = os.path.join(base, name)
+    real_out = os.path.realpath(outdir)
+    if os.path.commonpath([os.path.realpath(pdf), real_out]) == real_out:
+        sys.exit(f"The PDF is inside its own output folder ({outdir}); move it out first, "
+                 "or use --name / --out-dir")
     created = not os.path.isdir(outdir)
     if not created:
         # re-runs start clean, but only remove files this tool wrote (listed in its marker)

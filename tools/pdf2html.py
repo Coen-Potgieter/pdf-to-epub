@@ -50,7 +50,7 @@ PAGE_NUM_RE = re.compile(r"^\W*(?:page\s+)?(\d{1,4}|[ivxlcdm]{1,7})(?:\s+of\s+\d
 CHAPTER_RE = re.compile(r"^\s*(chapter|part|book|prologue|epilogue|introduction|preface|"
                         r"foreword|afterword|appendix|acknowledg|contents)\b", re.I)
 MATH_FONT_RE = re.compile(r"^(?:[A-Z]{6}\+)?(cm(mi|sy|ex|bsy|mib)|msam|msbm|eu[frsx]|lasy|rsfs|stmary|wasy|"
-                          r"esint|txsy|pxsy)|math|symbol|mt ?extra|stix|dingbat|wingding|^F\d+$", re.I)
+                          r"esint|txsy|pxsy)|math|symbol|mt ?extra|stix|dingbat|wingding", re.I)
 STARTS_HEADING_RE = re.compile(r"\s*(\d+\.\s|(part|appendix|chapter|book)\s+[ivxlc\d]+\b)", re.I)
 LABEL_RE = re.compile(r"^(chapter|part|book|section)\s+([0-9]+|[ivxlcdm]+|[a-z]+)\.?$", re.I)
 WORD_RE = re.compile(r"[A-Za-z\u00C0-\u024F]+(?:-[A-Za-z\u00C0-\u024F]+)*")
@@ -765,7 +765,13 @@ class Converter:
         for i, p in enumerate(paras[:-1]):
             nxt = paras[i + 1]
             if is_drop_cap(p, nxt):
-                nxt.runs[0].text = p.text + nxt.runs[0].text.lstrip()
+                cap, rest = p.text.strip(), nxt.runs[0].text.lstrip()
+                m = re.match(r"[^\W\d_]+", rest)
+                w = m.group(0).lower() if m else ""
+                # one-letter words: "I" + "am" -> "I am", but "I" + "t was" -> "It was"
+                sep = " " if (cap in ("A", "I", "O") and w and w in self.words
+                              and (cap + w).lower() not in self.words) else ""
+                nxt.runs[0].text = cap + sep + rest
                 p.kind = "drop"
         paras[:] = [p for p in paras if p.kind != "drop"]
 

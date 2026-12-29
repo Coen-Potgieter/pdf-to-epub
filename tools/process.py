@@ -54,7 +54,7 @@ def book_name(pdf, title=None, author=None):
 def safe_name(name):
     """A file/folder name that can't escape or collide with its parent (never '', '.' or '..')."""
     name = re.sub(r'[\\/:*?"<>|#%\x00-\x1f]+', " ", name or "")
-    name = re.sub(r"\s+", " ", name).strip().strip(".").strip()[:120]
+    name = re.sub(r"\s+", " ", name).strip().strip(".~").strip()[:120]
     return name or "book"
 
 
@@ -64,8 +64,10 @@ MARKER = ".pdf-to-epub"   # lists the files this tool wrote into an output folde
 def inspect(pdf):
     """What to look at before converting: metadata, outline, text layer, a sample page."""
     doc = fitz.open(pdf)
-    print(f"pages: {doc.page_count}   encrypted: {doc.needs_pass}")
+    print(f"pages: {doc.page_count}   password-protected: {'yes' if doc.needs_pass else 'no'}")
     if doc.needs_pass:
+        print("This PDF needs a password to open. Remove the protection first (e.g. `qpdf --decrypt "
+              "--password=PW in.pdf out.pdf`) if you own the document.")
         return
     print("metadata:", {k: v for k, v in (doc.metadata or {}).items() if v})
     try:
@@ -108,7 +110,8 @@ def quality_report(html_path, convert_log, val):
     out += ["", "## Headings (become the Kindle table of contents)"]
     for lvl, attrs, inner in heads:
         mark = "  [chapter]" if "chapter" in attrs else ""
-        out.append(f"{'  ' * (int(lvl) - 1)}- h{lvl}: {text(inner.replace('<br/>', ' / '))}{mark}")
+        inner = re.sub(r"<sup>.*?</sup>", "", inner.replace("<br/>", " / "), flags=re.S)
+        out.append(f"{'  ' * (int(lvl) - 1)}- h{lvl}: {text(inner)}{mark}")
     out += ["", "## Things to check",
             f"- paragraphs: {len(paras)}, headings: {len(heads)}, longest paragraph: {longest} chars"
             + ("  <- suspiciously long, paragraph splitting may have failed" if longest > 6000 else ""),
@@ -153,8 +156,6 @@ def main():
         sys.exit(0 if exe else 1)
     if not args.pdf:
         ap.error("give a PDF (or --check)")
-    if not find_ebook_convert():
-        sys.exit("Calibre's ebook-convert not found: install Calibre from https://calibre-ebook.com")
 
     pdf = os.path.abspath(os.path.expanduser(args.pdf))
     if not os.path.isfile(pdf):
@@ -162,6 +163,8 @@ def main():
     if args.inspect:
         inspect(pdf)
         return
+    if not find_ebook_convert():
+        sys.exit("Calibre's ebook-convert not found: install Calibre from https://calibre-ebook.com")
     if args.done and not os.path.isdir(os.path.join(ROOT, ".git")):
         sys.exit("--done only works in a clone of the pdf-to-epub repo (it moves the PDF to its processed/ folder).")
     try:
@@ -177,22 +180,27 @@ def main():
         marker = os.path.join(outdir, MARKER)
         if os.path.isfile(marker):
             with open(marker, encoding="utf-8") as f:
-                for entry in f.read().splitlines():
-                    path = os.path.join(outdir, entry)
-                    if (not entry or entry in (".", "..") or os.path.dirname(entry)
-                            or os.path.realpath(path) == os.path.realpath(pdf)):
-                        continue   # only plain names inside this folder, never the input PDF
-                    if os.path.isdir(path):
-                        shutil.rmtree(path)
-                    elif os.path.exists(path):
-                        os.remove(path)
+                entries = f.read().splitlines()
+            source = next((e[len("#source "):] for e in entries if e.startswith("#source ")), None)
+            if source and os.path.exists(source) and not os.path.samefile(source, pdf):
+                sys.exit(f"{outdir} holds the conversion of a different PDF ({source}); use --name")
+            for entry in entries:
+                path = os.path.join(outdir, entry)
+                if (not entry or entry.startswith("#") or entry in (".", "..") or os.path.dirname(entry)
+                        or not os.path.lexists(path)
+                        or (os.path.exists(path) and os.path.samefile(path, pdf))):
+                    continue   # only plain names inside this folder, never the input PDF
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)    # files and symlinks (a link is removed, never its target)
         elif os.listdir(outdir):
             sys.exit(f"{outdir} already exists and wasn't made by this tool; use --name or --out-dir")
     os.makedirs(outdir, exist_ok=True)
     html_out = os.path.join(outdir, name + ".html")
     outputs = [name + ".html", name + "_files", name + ".epub", "report.md", MARKER]
     with open(os.path.join(outdir, MARKER), "w", encoding="utf-8") as f:
-        f.write("\n".join(outputs) + "\n")
+        f.write(f"#source {pdf}\n" + "\n".join(outputs) + "\n")
 
     cmd = [sys.executable, os.path.join(TOOLS, "pdf2html.py"), pdf, "-o", html_out, "--epub", "--debug"]
     if title:

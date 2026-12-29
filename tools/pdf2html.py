@@ -49,6 +49,8 @@ CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 PAGE_NUM_RE = re.compile(r"^\W*(?:page\s+)?(\d{1,4}|[ivxlcdm]{1,7})(?:\s+of\s+\d+)?\W*$", re.I)
 CHAPTER_RE = re.compile(r"^\s*(chapter|part|book|prologue|epilogue|introduction|preface|"
                         r"foreword|afterword|appendix|acknowledg|contents)\b", re.I)
+MATH_FONT_RE = re.compile(r"^(?:[A-Z]{6}\+)?(cm(mi|sy|ex|bsy|mib)|msam|msbm|eu[frsx]|lasy|rsfs|stmary|wasy|"
+                          r"esint|txsy|pxsy)|math|symbol|mt ?extra|stix|dingbat|wingding|^F\d+$", re.I)
 STARTS_HEADING_RE = re.compile(r"\s*(\d+\.\s|(part|appendix|chapter|book)\s+[ivxlc\d]+\b)", re.I)
 LABEL_RE = re.compile(r"^(chapter|part|book|section)\s+([0-9]+|[ivxlcdm]+|[a-z]+)\.?$", re.I)
 WORD_RE = re.compile(r"[A-Za-z\u00C0-\u024F]+(?:-[A-Za-z\u00C0-\u024F]+)*")
@@ -130,9 +132,8 @@ def clean(t):
     for k, v in LIGATURES.items():
         t = t.replace(k, v)
     t = re.sub(r"[\u2000-\u200a\u202f\u205f]", " ", t)
-    # glyphs without a Unicode mapping (common in TeX math fonts) come out as U+FFFD or
-    # private-use code points, which e-readers draw as boxes: drop them
-    t = re.sub("[\ufffd\ue000-\uf8ff]", "", t)
+    # glyphs without any Unicode mapping come out as U+FFFD, drawn as boxes by e-readers
+    t = t.replace("\ufffd", "")
     return CTRL_RE.sub("", t).replace("\t", " ")
 
 
@@ -214,6 +215,10 @@ def extract_page(page, pno, keep_order=False, figures=True):
             runs = []
             for s in l["spans"]:
                 t = clean(s["text"])
+                if MATH_FONT_RE.search(s["font"]):
+                    # math/symbol fonts put unmapped glyphs in the private-use area (boxes on an
+                    # e-reader); text fonts may use it for ligatures, so only strip it here
+                    t = re.sub("[\ue000-\uf8ff]", "", t)
                 if not t:
                     continue
                 font = s["font"].lower()
@@ -579,7 +584,11 @@ class Converter:
                            and sum(map(isind, lines)) / len(lines) > 0.3 and not all(map(isind, lines)))
                 # line gap measured at top *and* bottom: an inline drop cap makes the first line
                 # taller, which must not look like a paragraph break
-                gap = lambda a, b: min(b.y0 - a.y0, b.y1 - a.y1)
+                def gap(a, b):
+                    first = next((r for r in a.runs if r.text.strip()), None)
+                    if first is not None and first.size >= 1.5 * a.size:
+                        return min(b.y0 - a.y0, b.y1 - a.y1)
+                    return b.y0 - a.y0
                 cur: Para | None = None
                 prev: Line = lines[0]
                 for ln in lines:
@@ -736,16 +745,26 @@ class Converter:
                     j += 1
                     if j < len(paras) and STARTS_HEADING_RE.match(paras[j].text):
                         break   # "1. NEXT SECTION" / "PART II" starts a heading of its own
-                if j > i and j < len(paras) and paras[j].kind == "p" and (
-                        not paras[j].text.isupper() or STARTS_HEADING_RE.match(paras[j].text)):
+                if j > i and j < len(paras) and (paras[j].kind == "img" or paras[j].kind == "p" and (
+                        not paras[j].text.isupper() or STARTS_HEADING_RE.match(paras[j].text))):
                     for q in paras[i:j]:
                         q.kind, q.level = "h", lvl   # consecutive heading lines are merged below
                 i = max(j, i + 1)
 
-        # drop caps: a huge 1-2 letter "heading" followed by body text
+        # drop caps: a huge 1-2 letter "heading" at the left edge of the paragraph that follows,
+        # reaching down beside its first lines. A centred "IV" above the text is a chapter number.
+        def is_drop_cap(p, nxt):
+            if not (p.kind == "h" and len(p.text.strip()) <= 2 and p.text.strip()[:1].isalpha()
+                    and nxt.kind == "p" and nxt.page == p.page and p.size >= 1.6 * body):
+                return False
+            first, cap = nxt.lines[0], p.lines[0]
+            left = min(min(l.x0 for l in nxt.lines), self.geom[p.page][0])
+            return (abs(cap.x0 - left) < body                    # at the paragraph's left margin
+                    and cap.x1 <= first.x0 + 2                   # beside (not above) the first line
+                    and p.lines[-1].y1 > first.y0 + 0.3 * (first.y1 - first.y0))
         for i, p in enumerate(paras[:-1]):
             nxt = paras[i + 1]
-            if p.kind == "h" and len(p.text) <= 2 and p.text[:1].isalpha() and nxt.kind == "p":
+            if is_drop_cap(p, nxt):
                 nxt.runs[0].text = p.text + nxt.runs[0].text.lstrip()
                 p.kind = "drop"
         paras[:] = [p for p in paras if p.kind != "drop"]
@@ -774,7 +793,16 @@ class Converter:
         # sequence; an isolated "5" from a table or an "x" from a formula is not a heading
         hs = [p for p in paras if p.kind == "h" and not getattr(p, "outline", False)]
         nums = [bare_number(heading_text(p)) for p in hs]
-        sequence = {1, 2, 3} <= set(n for n in nums if n)
+        # chapter numbers rise in reading order on different pages (I, II … / XIII, XIV … / 7, 8 …)
+        seen = {}
+        sequence = False
+        for p, n in zip(hs, nums):
+            if n is None:
+                continue
+            if n - 1 in seen and seen[n - 1] < p.page:
+                sequence = True
+                break
+            seen.setdefault(n, p.page)
         for p, n in zip(hs, nums):
             core = re.sub(r"[\W_]", "", heading_text(p))
             if (n is not None and not sequence) or (n is None and len(core) <= 1):
@@ -816,8 +844,10 @@ class Converter:
             nxt = next((p for l, t, p in toc[i + 1:] if l <= lvl), npages + 1)
             is_chapter = lvl == 1 or (lvl == 2 and nxt - page >= 5)
             nt = norm(title)
-            if len(nt) < 2:
+            if not nt:
                 continue
+            short = len(nt) < 3          # "I", "V", "12": only an exact match counts
+            title_num = bare_number(title.split()[-1]) if title.split() else None
             for k, p in enumerate(paras):
                 if p.page not in (page - 1, page) or p.kind not in ("p", "h"):
                     continue
@@ -826,7 +856,10 @@ class Converter:
                 txt = norm(" ".join("".join(r.text for r in part if not r.sup) for part in parts))
                 if not txt or len(txt) > len(nt) + 40:
                     continue
-                if txt == nt or txt.endswith(nt) or nt.endswith(txt) or txt.startswith(nt) or nt.startswith(txt):
+                raw = " ".join("".join(r.text for r in part if not r.sup) for part in parts)
+                same_num = title_num is not None and bare_number(raw) == title_num   # "IV" ~ "Chapter IV"
+                if txt == nt or same_num or (not short and len(txt) >= 3 and (
+                        txt.endswith(nt) or nt.endswith(txt) or txt.startswith(nt) or nt.startswith(txt))):
                     if p.kind == "p":
                         p.heading_parts = [p.runs]
                     if getattr(p, "size_level", 0):
@@ -964,7 +997,7 @@ def bare_number(t):
     t = t.strip().rstrip(".").strip()
     if t.isdigit():
         return int(t)
-    if not re.fullmatch(r"[ivxlcdm]+", t, re.I):
+    if not re.fullmatch(r"[IVXLCDM]+", t):       # uppercase only: an italic "x" is a variable
         return None
     vals = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
     digits = [vals[ch] for ch in t.lower()]

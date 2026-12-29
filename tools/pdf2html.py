@@ -48,6 +48,7 @@ CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 PAGE_NUM_RE = re.compile(r"^\W*(?:page\s+)?(\d{1,4}|[ivxlcdm]{1,7})(?:\s+of\s+\d+)?\W*$", re.I)
 CHAPTER_RE = re.compile(r"^\s*(chapter|part|book|prologue|epilogue|introduction|preface|"
                         r"foreword|afterword|appendix|acknowledg|contents)\b", re.I)
+LABEL_RE = re.compile(r"^(chapter|part|book|section)\s+([0-9]+|[ivxlcdm]+|[a-z]+)\.?$", re.I)
 WORD_RE = re.compile(r"[A-Za-z\u00C0-\u024F]+(?:-[A-Za-z\u00C0-\u024F]+)*")
 
 
@@ -191,7 +192,7 @@ def parse_ranges(spec, n):
 
 
 # --------------------------------------------------------------------------- extraction
-def extract_page(page, pno, keep_order=False):
+def extract_page(page, pno, keep_order=False, figures=True):
     """Return a list of ('text', [Line]) / ('img', dict) items in reading order."""
     flags = fitz.TEXT_PRESERVE_IMAGES | fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_MEDIABOX_CLIP
     d = page.get_text("dict", flags=flags)
@@ -229,10 +230,64 @@ def extract_page(page, pno, keep_order=False):
         lines = merge_same_baseline(lines)
         if lines:
             items.append(("text", lines))
+    if figures:
+        items = add_vector_figures(page, items)
     if not keep_order and not is_multicolumn(items, page.rect):
         items.sort(key=lambda it: (round(item_bbox(it)[1]), item_bbox(it)[0]))
     return items
 
+
+
+def add_vector_figures(page, items):
+    """Render vector drawings (diagrams, charts) as images, with the labels drawn on them.
+
+    Line art isn't an image object, so it would otherwise vanish and leave its labels behind as
+    stray text. Rules, frames and boxes around ordinary text are left alone.
+    """
+    try:
+        drawings = page.get_drawings()
+        if not drawings:
+            return items
+        clusters = page.cluster_drawings(drawings=drawings)
+    except Exception:
+        return items
+    area = page.rect.width * page.rect.height
+    regions = []
+    for r in clusters:
+        r = fitz.Rect(r)
+        if r.width < 40 or r.height < 30 or r.width * r.height > 0.7 * area:
+            continue
+        paths = sum(1 for d in drawings if fitz.Rect(d["rect"]).intersects(r))
+        if paths < 2:
+            continue
+        # a box around running text (sidebar, framed quote) keeps its text: count real words inside
+        inside = [l for k, v in items if k == "text" for l in v
+                  if fitz.Rect(l.x0, l.y0, l.x1, l.y1).intersects(r)]
+        words = sum(len(l.text.split()) for l in inside if len(l.text.split()) > 4)
+        if words > 25:
+            continue
+        # pull in labels that sit on or just beside the drawing
+        for l in inside:
+            r |= fitz.Rect(l.x0, l.y0, l.x1, l.y1)
+        regions.append(r + (-3, -3, 3, 3))
+    if not regions:
+        return items
+    out = []
+    for kind, v in items:
+        if kind == "text":
+            v = [l for l in v if not any(fitz.Rect(l.x0, l.y0, l.x1, l.y1).intersects(r) for r in regions)]
+            if not v:
+                continue
+        out.append((kind, v))
+    for r in regions:
+        r &= page.rect
+        try:
+            pix = page.get_pixmap(clip=r, dpi=200)
+        except Exception:
+            continue
+        out.append(("img", {"type": 1, "bbox": tuple(r), "image": pix.tobytes("png"), "ext": "png",
+                            "width": pix.width, "height": pix.height, "vector": True}))
+    return out
 
 def item_bbox(it):
     kind, v = it
@@ -333,7 +388,7 @@ class Converter:
             if pno in self.skip:
                 continue
             page = self.doc[pno]
-            pages.append((pno, page.rect, extract_page(page, pno, self.args.keep_order)))
+            pages.append((pno, page.rect, extract_page(page, pno, self.args.keep_order, not self.args.no_images)))
 
         all_lines = [ln for _, _, items in pages for kind, v in items if kind == "text" for ln in v]
         if sum(len(l.text.strip()) for l in all_lines) < 50 * max(1, len(pages)) * 0.1:
@@ -471,7 +526,11 @@ class Converter:
                 lines = v
                 bl = min(l.x0 for l in lines)
                 lref = min(left, bl) if abs(bl - left) < 15 else bl
-                isind = lambda l: 2.5 < l.x0 - lref < 0.5 * colw
+                # lines wrapped beside a picture in the left margin are shifted, not indented
+                pics = [b["bbox"] for k2, b in items if k2 == "img" and b["bbox"][0] < lref + 20]
+                beside = lambda l: any(y0 - 2 <= (l.y0 + l.y1) / 2 <= y1 + 2 and x1 <= l.x0 + 3
+                                       for x0, y0, x1, y1 in pics)
+                isind = lambda l: 2.5 < l.x0 - lref < 0.5 * colw and not beside(l)
                 # hanging indents: indented lines follow *full-width* lines (continuations)
                 trans = [(a, b) for a, b in zip(lines, lines[1:]) if isind(b)]
                 full = sum(1 for a, b in trans if a.x1 >= right - 0.08 * colw or not is_terminal(a.text))
@@ -495,7 +554,7 @@ class Converter:
                             new = True
                         elif abs(ln.size - prev.size) > 0.6:
                             new = True
-                        elif ind and not (2.5 < prev.x0 - lref < 0.5 * colw):
+                        elif ind and not isind(prev):
                             # a stray indent in mid-sentence (previous line unfinished, this one
                             # starts lowercase) is a layout glitch, not a new paragraph
                             same_style = (all(r.bold for r in prev.runs if r.text.strip())
@@ -605,6 +664,18 @@ class Converter:
                         and i + 1 < len(paras) and paras[i + 1].kind == "p"
                         and not paras[i + 1].all_bold):
                     p.kind, p.level = "h", lvl
+            # body-size ALL-CAPS lines standing alone before body text ("1. PHYSICAL MEANING OF ...",
+            # "THE REMOTE CAUSE"): a common way to set section headings without a bigger font
+            for i, p in enumerate(paras):
+                letters = re.sub(r"[^\w]|[\d_]", "", p.text)
+                words = [w for w in p.text.split() if re.search(r"[^\W\d_]", w)]
+                if (p.kind == "p" and len(p.lines) == 1 and len(p.text.strip()) <= 80
+                        and abs(p.size - body) <= 1.5 and len(letters) >= 6 and len(words) >= 2
+                        and any(len(re.sub(r"[^\w]", "", w)) >= 4 for w in words) and "=" not in p.text
+                        and letters.isupper() and not p.text.rstrip().endswith((",", ";"))
+                        and i + 1 < len(paras) and paras[i + 1].kind == "p"
+                        and not paras[i + 1].text.isupper()):
+                    p.kind, p.level = "h", lvl
 
         # drop caps: a huge 1-2 letter "heading" followed by body text
         for i, p in enumerate(paras[:-1]):
@@ -632,6 +703,11 @@ class Converter:
 
         self.apply_outline(paras)
 
+        # a "heading" without a single letter (numbers from a table or formula) is not a heading
+        for p in paras:
+            if p.kind == "h" and not re.search(r"[^\W\d_]", heading_text(p)):
+                p.kind, p.centered, p.heading_parts = "p", True, []
+
         # which level marks chapters?
         hs = [p for p in paras if p.kind == "h"]
         outline_mode = any(getattr(p, "outline", False) for p in hs)
@@ -653,18 +729,29 @@ class Converter:
         norm = lambda s: re.sub(r"[^a-z0-9]+", "", s.lower())
         matched = 0
         lvl_map = {}
-        maxlvl = max(l for l, _, _ in toc)
         npages = len(self.doc)
+        # a top-level entry spanning most of the book (the book's own title wrapping everything)
+        # is not a real level: lift its children so the true chapters count as chapters
+        toc = [list(e) for e in toc]
+        tops = [i for i, e in enumerate(toc) if e[0] == 1] + [len(toc)]
+        for a, b in zip(tops, tops[1:]):
+            end = toc[b][2] if b < len(toc) else npages + 1
+            if b - a > 2 and end - toc[a][2] > 0.6 * npages:
+                for e in toc[a + 1:b]:
+                    e[0] = max(1, e[0] - 1)
+        maxlvl = max(l for l, _, _ in toc)
         for i, (lvl, title, page) in enumerate(toc):
             nxt = next((p for l, t, p in toc[i + 1:] if l <= lvl), npages + 1)
             is_chapter = lvl == 1 or (lvl == 2 and nxt - page >= 5)
             nt = norm(title)
             if len(nt) < 2:
                 continue
-            for p in paras:
+            for k, p in enumerate(paras):
                 if p.page not in (page - 1, page) or p.kind not in ("p", "h"):
                     continue
-                txt = norm(heading_text(p) if p.kind == "h" else p.text)
+                # ignore superscripts: a footnote marker on a heading ("Schools.¹") breaks the match
+                parts = p.heading_parts if p.kind == "h" and p.heading_parts else [p.runs]
+                txt = norm(" ".join("".join(r.text for r in part if not r.sup) for part in parts))
                 if not txt or len(txt) > len(nt) + 40:
                     continue
                 if txt == nt or txt.endswith(nt) or nt.endswith(txt) or txt.startswith(nt) or nt.startswith(txt):
@@ -675,6 +762,13 @@ class Converter:
                     p.kind, p.level = "h", min(lvl, 6)
                     p.chapter = is_chapter
                     p.outline = True
+                    # a bare "CHAPTER II." line just above the title belongs to the heading
+                    lab = paras[k - 1] if k else None
+                    if (lab is not None and lab.kind in ("p", "h") and lab.page == p.page
+                            and not getattr(lab, "outline", False)
+                            and LABEL_RE.match(lab.text.strip())):
+                        p.heading_parts = [lab.runs] + (p.heading_parts or [p.runs])
+                        lab.kind = "drop"
                     matched += 1
                     break
         if matched:
@@ -690,6 +784,7 @@ class Converter:
                             for part in p.heading_parts:
                                 runs += part + [Run(" ", part[0].size)]
                             p.runs = runs[:-1]
+        paras[:] = [p for p in paras if p.kind != "drop"]
         self.stats["outline_matches"] = f"{matched}/{len(toc)}"
 
     def link_notes(self, paras):
@@ -860,7 +955,16 @@ div.img img {{ max-width: 100%; height: auto; }}
     for p in stream:
         if p.kind == "h":
             lvl = max(1, min(p.level, 6))
-            inner = " <br/>".join(runs_html(part, ignore_bold=True) for part in p.heading_parts or [p.runs])
+            parts = p.heading_parts or [p.runs]
+            def smallcaps(part):
+                # an all-lowercase heading line is a small-caps font storing lowercase glyphs:
+                # show it as capitals, the way the page displays it
+                letters = "".join(r.text for r in part if not r.sup)
+                if re.search(r"[a-z]", letters) and not re.search(r"[A-Z]", letters):
+                    return [dataclasses.replace(r, text=r.text.upper()) if not r.sup else r for r in part]
+                return part
+            parts = [smallcaps(part) for part in parts]
+            inner = " <br/>".join(runs_html(part, ignore_bold=True) for part in parts)
             cls = ' class="chapter"' if p.chapter else ""
             out.append(f"<h{lvl}{cls}>{inner}</h{lvl}>")
             after_heading = True

@@ -8,7 +8,8 @@ mimics the printed page, which is unreadable on a small screen. This project reb
 footnotes, block quotes and images — so the text reflows, the font size can be changed, and the
 Kindle table of contents works.
 
-Intended for DRM-free PDFs you own, public-domain books and papers.
+It's a command-line tool (Python + Calibre), and also a Claude Code plugin. Intended for DRM-free
+PDFs you own, public-domain books and papers.
 
 ![A PDF page shrunk onto a 6-inch screen next to the same passage as a reflowed EPUB](docs/before-after.png)
 
@@ -37,17 +38,21 @@ text of every page and reconstructs a clean HTML book:
 - **Headings** are detected from font size and weight relative to the body text, then aligned with
   the PDF outline (bookmarks) when there is one, giving a nested Part → Chapter → Section TOC.
   Chapter headings get a page break and become split points in the EPUB.
-- **Footnotes** are matched to their superscript markers and moved to the end of each chapter, with
-  links both ways (the pattern Kindle shows as pop-up notes).
-- **Block quotes, scene breaks, drop caps and images** are preserved; images are extracted with
-  the orientation the page actually displays them in.
+- **Numbered footnotes** are matched to their superscript markers and moved to the end of each
+  chapter, with links both ways (the markup Kindle normally shows as pop-up notes). Symbol markers
+  (`*`, `†`) are not linked yet.
+- **Block quotes, scene breaks, drop caps and images** are preserved; images stored mirrored or
+  upside down are turned the right way round.
 - **Vector figures** — diagrams, charts and ruled tables drawn as line art rather than stored as
   images — are rendered as pictures together with their labels instead of vanishing.
-- Printed "Contents" pages, covers and repeated decorations are skipped.
+- Printed "Contents" pages (found via the outline, or a "Contents" page listing page numbers),
+  covers and repeated decorations are skipped. Glyphs without a Unicode mapping (common in TeX
+  math fonts) are dropped instead of showing up as boxes.
 
 The HTML is then converted to EPUB with Calibre's `ebook-convert`, and `tools/validate_epub.py`
 checks the result: well-formed XHTML, every link, anchor and image resolves, manifest and metadata
-are complete.
+are complete. Test conversions of ten books also pass the W3C
+[epubcheck](https://www.w3.org/publishing/epubcheck/) with no errors or warnings.
 
 `tools/process.py` runs the whole pipeline for one PDF and writes a `report.md` that flags anything
 suspicious — leftover page numbers, paragraphs that start lowercase (a likely missed join),
@@ -64,6 +69,7 @@ python3 tools/process.py "inbox/book.pdf" -- --skip-pages 1-2  # converter flags
 python3 tools/process.py "inbox/book.pdf" --done               # also move the PDF to processed/
 python3 tools/process.py ~/Books/book.pdf --out-dir ~/Books    # write the output somewhere else
 python3 tools/process.py --check                               # are PyMuPDF and Calibre installed?
+python3 tools/process.py book.pdf --inspect                    # metadata, outline, text layer, sample page
 ```
 
 Output lands in `output/<Title - Author>/` (or `--out-dir`): the `.epub`, the intermediate
@@ -75,10 +81,11 @@ Output lands in `output/<Title - Author>/` (or `--out-dir`): the `.epub`, the in
 | `--heading-ratio 1.1` | headings are only slightly larger than body text |
 | `--chapter-level N` | force which heading level counts as a chapter |
 | `--no-outline` | the PDF's bookmarks are wrong |
-| `--no-bold-headings` | bold lead-ins are wrongly becoming headings |
+| `--no-bold-headings` | bold lead-ins or ALL-CAPS lines are wrongly becoming headings |
 | `--keep-order` | text order gets scrambled |
 | `--inline-notes` | keep footnotes under their paragraph |
-| `--title` / `--author` | PDF metadata is missing or wrong |
+| `--title` / `--author` | PDF metadata is missing or wrong (pass these to `process.py`) |
+| `--lang fr` | the book isn't English and the PDF has no language tag |
 
 Then add the EPUB to Calibre, use *Download metadata* for a better cover and description, and send
 it to the device.
@@ -93,10 +100,12 @@ conversion looks like.
 
 ## Limitations
 
-- Scanned PDFs need OCR first (e.g. `ocrmypdf in.pdf out.pdf`).
+- Scanned PDFs need OCR first (e.g. `ocrmypdf in.pdf out.pdf`), and even then the results are much
+  rougher than for born-digital PDFs (stray headings, merged dialogue).
 - Two-column body text and sidebars don't reflow well; tables and charts come through as images.
 - Display equations come out as plain text fragments rather than typeset math.
-- Notes keyed to printed page numbers (rather than superscript markers) can't be linked.
+- Notes keyed to printed page numbers, or marked with symbols (`*`, `†`), aren't linked.
+- Tested on macOS; Windows and Linux should work but haven't been tested.
 
 ## License
 

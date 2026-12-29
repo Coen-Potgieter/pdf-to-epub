@@ -29,11 +29,15 @@ installing**: `python3 -m pip install pymupdf`; Calibre comes from https://calib
 For each PDF (from `$ARGUMENTS` or the conversation; for a folder, each `.pdf` in turn):
 
 ```bash
-python3 -c "import fitz,sys; d=fitz.open(sys.argv[1]); print(d.page_count, d.metadata); print(d.get_toc()[:40]); print(d[min(10, d.page_count-1)].get_text()[:1500])" "book.pdf"
+python3 ${CLAUDE_PLUGIN_ROOT}/tools/process.py "book.pdf" --inspect
 ```
 
-- No text on content pages → it's a scan. Stop and suggest OCR first (`ocrmypdf in.pdf out.pdf`).
+It prints page count, metadata, language tag, outline and a sample page.
+
+- Little or no text layer → it's a scan. Stop and suggest OCR first (`ocrmypdf in.pdf out.pdf`),
+  and warn that OCR'd books convert much less cleanly than born-digital PDFs.
 - Empty or junk title/author in the metadata → pass `--title` / `--author` in step 3.
+- Not English and no language tag → pass `-- --lang xx` in step 3.
 
 ## 3. Convert
 
@@ -58,7 +62,8 @@ What good looks like:
 - No running headers, footers or page numbers in the text (the report lists suspicious short and
   number-only paragraphs).
 - Paragraphs joined across lines and pages; few plain paragraphs start lowercase.
-- `footnotes_linked: N/N` - markers link to notes at the end of each chapter and back.
+- `footnotes_linked: N/N` - numbered markers link to notes at the end of each chapter and back
+  (symbol markers like `*` or `†` aren't linked; mention it if the book uses them).
 - Validation: 0 problems; title, author, language and cover present.
 
 ## 5. Fix with flags and re-run
@@ -69,7 +74,8 @@ What good looks like:
 | Headings only slightly bigger than body text are missed | `--heading-ratio 1.1` |
 | Wrong level used for chapters | `--chapter-level N` |
 | PDF bookmarks are wrong | `--no-outline` |
-| Bold lead-ins become headings | `--no-bold-headings` |
+| Bold lead-ins or ALL-CAPS lines become headings | `--no-bold-headings` |
+| Wrong book language | `--lang fr` (or `de`, `es`, …) |
 | Text order scrambled | `--keep-order` |
 | Footnotes should stay under their paragraph | `--inline-notes` |
 | Spurious images | `--no-images` |

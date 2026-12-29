@@ -35,6 +35,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import zipfile
 from dataclasses import dataclass, field
 
 try:
@@ -48,6 +49,7 @@ CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 PAGE_NUM_RE = re.compile(r"^\W*(?:page\s+)?(\d{1,4}|[ivxlcdm]{1,7})(?:\s+of\s+\d+)?\W*$", re.I)
 CHAPTER_RE = re.compile(r"^\s*(chapter|part|book|prologue|epilogue|introduction|preface|"
                         r"foreword|afterword|appendix|acknowledg|contents)\b", re.I)
+STARTS_HEADING_RE = re.compile(r"\s*(\d+\.\s|(part|appendix|chapter|book)\s+[ivxlc\d]+\b)", re.I)
 LABEL_RE = re.compile(r"^(chapter|part|book|section)\s+([0-9]+|[ivxlcdm]+|[a-z]+)\.?$", re.I)
 WORD_RE = re.compile(r"[A-Za-z\u00C0-\u024F]+(?:-[A-Za-z\u00C0-\u024F]+)*")
 
@@ -128,6 +130,9 @@ def clean(t):
     for k, v in LIGATURES.items():
         t = t.replace(k, v)
     t = re.sub(r"[\u2000-\u200a\u202f\u205f]", " ", t)
+    # glyphs without a Unicode mapping (common in TeX math fonts) come out as U+FFFD or
+    # private-use code points, which e-readers draw as boxes: drop them
+    t = re.sub("[\ufffd\ue000-\uf8ff]", "", t)
     return CTRL_RE.sub("", t).replace("\t", " ")
 
 
@@ -252,6 +257,9 @@ def add_vector_figures(page, items):
     except Exception:
         return items
     area = page.rect.width * page.rect.height
+    sizes = collections.Counter(round(l.size, 1) for k, v in items if k == "text" for l in v
+                                for _ in range(max(1, len(l.text))))
+    page_size = sizes.most_common(1)[0][0] if sizes else 10
     regions = []
     for r in clusters:
         r = fitz.Rect(r)
@@ -263,6 +271,9 @@ def add_vector_figures(page, items):
                   if fitz.Rect(l.x0, l.y0, l.x1, l.y1).intersects(r)]
         words = sum(len(l.text.split()) for l in inside if len(l.text.split()) > 4)
         if words > 25 or (paths < 2 and any(len(l.text.split()) >= 3 for l in inside)):
+            continue
+        # a decorative frame around a title: large text made of real words stays text
+        if any(l.size >= 1.15 * page_size and len(re.findall(r"[^\W\d_]{3,}", l.text)) >= 2 for l in inside):
             continue
         # pull in labels on the drawing, and short ones ("A", "B′") just outside its edges
         near = r + (-12, -12, 12, 12)
@@ -344,13 +355,37 @@ class Converter:
             sys.exit("PDF is password protected.")
         self.skip = parse_ranges(args.skip_pages, len(self.doc))
         if not args.keep_contents:
-            toc = self.doc.get_toc(simple=True)
-            for i, (lvl, title, page) in enumerate(toc):
-                if re.fullmatch(r"\s*(table of )?contents\s*", title, re.I):
-                    end = next((p for l, t, p in toc[i + 1:] if l <= lvl and p > page), page + 1)
-                    self.skip.update(range(page - 1, end - 1))
+            self.skip_contents_pages()
         self.words = set()
         self.stats = {}
+
+    def skip_contents_pages(self):
+        """Drop the printed table of contents (the EPUB gets its own)."""
+        is_contents = lambda t: re.fullmatch(r"\W*(table of )?contents\W*", t, re.I)
+        toc = self.doc.get_toc(simple=True)
+        for i, (lvl, title, page) in enumerate(toc):
+            if is_contents(title):
+                end = next((p for l, t, p in toc[i + 1:] if l <= lvl and p > page), page + 1)
+                self.skip.update(range(page - 1, end - 1))
+                return
+        # no outline entry: a page near the front headed "Contents" whose lines mostly end in
+        # page numbers, plus the pages that continue it
+        ends_in_number = re.compile(r".*[\s.](\d{1,4}|[ivxlc]{1,7})\s*$", re.I)
+        def numbered_share(lines):
+            lines = [l for l in lines if len(l.strip()) > 2]
+            return sum(1 for l in lines if ends_in_number.match(l)) / max(1, len(lines))
+        n = len(self.doc)
+        for pno in range(min(n, max(10, n // 8))):
+            lines = [l for l in self.doc[pno].get_text().splitlines() if l.strip()]
+            if not any(is_contents(l.strip()) for l in lines[:4]) or numbered_share(lines) < 0.4:
+                continue
+            self.skip.add(pno)
+            for nxt in range(pno + 1, min(n, pno + 15)):
+                more = [l for l in self.doc[nxt].get_text().splitlines() if l.strip()]
+                if numbered_share(more) < 0.5:
+                    break
+                self.skip.add(nxt)
+            return
 
     # ---- helpers ---------------------------------------------------------
     def join_runs(self, dst, src):
@@ -542,6 +577,9 @@ class Converter:
                 full = sum(1 for a, b in trans if a.x1 >= right - 0.08 * colw or not is_terminal(a.text))
                 hanging = (len(lines) >= 3 and len(trans) >= 2 and full / len(trans) > 0.6
                            and sum(map(isind, lines)) / len(lines) > 0.3 and not all(map(isind, lines)))
+                # line gap measured at top *and* bottom: an inline drop cap makes the first line
+                # taller, which must not look like a paragraph break
+                gap = lambda a, b: min(b.y0 - a.y0, b.y1 - a.y1)
                 cur: Para | None = None
                 prev: Line = lines[0]
                 for ln in lines:
@@ -552,11 +590,11 @@ class Converter:
                             and first_run.text.strip().isdigit() and ln.size < self.body * 0.95):
                         new = True
                     elif cur is not None and hanging:
-                        if not ind or ln.y0 - prev.y0 > 1.35 * self.pitch * max(1, ln.size / self.body) \
+                        if not ind or gap(prev, ln) > 1.35 * self.pitch * max(1, ln.size / self.body) \
                                 or ln.y0 < prev.y0 - 2:
                             new = True
                     elif cur is not None:
-                        if ln.y0 - prev.y0 > 1.35 * self.pitch * max(1, ln.size / self.body) or ln.y0 < prev.y0 - 2:
+                        if gap(prev, ln) > 1.35 * self.pitch * max(1, ln.size / self.body) or ln.y0 < prev.y0 - 2:
                             new = True
                         elif abs(ln.size - prev.size) > 0.6:
                             new = True
@@ -671,17 +709,38 @@ class Converter:
                         and not paras[i + 1].all_bold):
                     p.kind, p.level = "h", lvl
             # body-size ALL-CAPS lines standing alone before body text ("1. PHYSICAL MEANING OF ...",
-            # "THE REMOTE CAUSE"): a common way to set section headings without a bigger font
-            for i, p in enumerate(paras):
-                letters = re.sub(r"[^\w]|[\d_]", "", p.text)
-                words = [w for w in p.text.split() if re.search(r"[^\W\d_]", w)]
-                if (p.kind == "p" and len(p.lines) == 1 and len(p.text.strip()) <= 80
-                        and abs(p.size - body) <= 1.5 and len(letters) >= 6 and len(words) >= 2
-                        and any(len(re.sub(r"[^\w]", "", w)) >= 4 for w in words) and "=" not in p.text
-                        and letters.isupper() and not p.text.rstrip().endswith((",", ";"))
-                        and i + 1 < len(paras) and paras[i + 1].kind == "p"
-                        and not paras[i + 1].text.isupper()):
-                    p.kind, p.level = "h", lvl
+            # "THE REMOTE CAUSE", "PREFACE"): a common way to set headings without a bigger font.
+            # Up to three such lines in a row form one (wrapped) heading.
+            def caps_line(p, comma_ok=False):
+                t = p.text.strip()
+                if not (p.kind == "p" and len(p.lines) <= 3 and 0 < len(t) <= 80 * len(p.lines)
+                        and abs(p.size - body) <= 1.5):
+                    return False
+                letters = re.sub(r"[\W\d_]", "", t)
+                if (not letters or not letters.isupper() or "***" in t or "=" in t
+                        or (t.endswith((",", ";")) and not comma_ok) or re.match(r"BY\s", t)):
+                    return False
+                if CHAPTER_RE.match(t) or LABEL_RE.match(t.rstrip(".")) or re.fullmatch(
+                        r"(appendix|part|book)\s+[ivxlc\d]+\.?", t, re.I):
+                    return True        # PREFACE, PART II, APPENDIX IV
+                words = [w for w in t.split() if re.search(r"[^\W\d_]", w)]
+                return (len(letters) >= 6 and len(words) >= 2
+                        and any(len(re.sub(r"[\W_]", "", w)) >= 4 for w in words))
+            i = 0
+            while i < len(paras):
+                j = i
+                # a line ending in a comma only counts when the title continues on the next line
+                cont = lambda k: (caps_line(paras[k]) or (k + 1 < len(paras) and caps_line(paras[k], True)
+                                                          and caps_line(paras[k + 1])))
+                while j < len(paras) and j - i < 3 and paras[j].page == paras[i].page and cont(j):
+                    j += 1
+                    if j < len(paras) and STARTS_HEADING_RE.match(paras[j].text):
+                        break   # "1. NEXT SECTION" / "PART II" starts a heading of its own
+                if j > i and j < len(paras) and paras[j].kind == "p" and (
+                        not paras[j].text.isupper() or STARTS_HEADING_RE.match(paras[j].text)):
+                    for q in paras[i:j]:
+                        q.kind, q.level = "h", lvl   # consecutive heading lines are merged below
+                i = max(j, i + 1)
 
         # drop caps: a huge 1-2 letter "heading" followed by body text
         for i, p in enumerate(paras[:-1]):
@@ -696,8 +755,10 @@ class Converter:
         for p in paras:
             m = merged[-1] if merged else None
             if (p.kind == "h" and m is not None and m.kind == "h" and m.page == p.page
-                    and ((len(m.heading_parts) == 1 and len(m.text) <= 12) or abs(m.size - p.size) < 0.8)
-                    and len(p.text) <= 150 and not re.match(r"^\d+\.\d", p.text)):
+                    and ((len(m.heading_parts) == 1 and len(m.text) <= 12) or abs(m.size - p.size) < 0.8
+                         or abs(dominant_size(m.heading_parts[-1]) - p.size) < 0.8)
+                    and len(p.text) <= 150 and not re.match(r"^\d+\.\d", p.text)
+                    and not (len(m.text) > 12 and STARTS_HEADING_RE.match(p.text))):
                 m = merged[-1]
                 m.heading_parts.append(p.runs)
                 m.level = min(m.level, p.level)
@@ -709,9 +770,14 @@ class Converter:
 
         self.apply_outline(paras)
 
-        # a "heading" without a single letter (numbers from a table or formula) is not a heading
-        for p in paras:
-            if p.kind == "h" and not re.search(r"[^\W\d_]", heading_text(p)):
+        # bare numbers / single symbols as headings: real chapter numbers ("1", "II") come in a
+        # sequence; an isolated "5" from a table or an "x" from a formula is not a heading
+        hs = [p for p in paras if p.kind == "h" and not getattr(p, "outline", False)]
+        nums = [bare_number(heading_text(p)) for p in hs]
+        sequence = {1, 2, 3} <= set(n for n in nums if n)
+        for p, n in zip(hs, nums):
+            core = re.sub(r"[\W_]", "", heading_text(p))
+            if (n is not None and not sequence) or (n is None and len(core) <= 1):
                 p.kind, p.centered, p.heading_parts = "p", True, []
 
         # which level marks chapters?
@@ -893,6 +959,27 @@ class Converter:
         return out
 
 
+def bare_number(t):
+    """'12', '12.', 'XIV' -> int; anything else -> None."""
+    t = t.strip().rstrip(".").strip()
+    if t.isdigit():
+        return int(t)
+    if not re.fullmatch(r"[ivxlcdm]+", t, re.I):
+        return None
+    vals = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+    digits = [vals[ch] for ch in t.lower()]
+    return sum(-d if i + 1 < len(digits) and d < digits[i + 1] else d for i, d in enumerate(digits))
+
+
+def smallcaps(part):
+    """An all-lowercase heading line is a small-caps font storing lowercase glyphs:
+    show it as capitals, the way the page displays it."""
+    letters = "".join(r.text for r in part if not r.sup)
+    if re.search(r"[a-z]", letters) and not re.search(r"[A-Z]", letters):
+        return [dataclasses.replace(r, text=r.text.upper()) if not r.sup else r for r in part]
+    return part
+
+
 def heading_text(p):
     return " ".join("".join(r.text for r in part).strip() for part in (p.heading_parts or [p.runs]))
 
@@ -961,14 +1048,19 @@ div.img img {{ max-width: 100%; height: auto; }}
     for p in stream:
         if p.kind == "h":
             lvl = max(1, min(p.level, 6))
-            parts = p.heading_parts or [p.runs]
-            def smallcaps(part):
-                # an all-lowercase heading line is a small-caps font storing lowercase glyphs:
-                # show it as capitals, the way the page displays it
-                letters = "".join(r.text for r in part if not r.sup)
-                if re.search(r"[a-z]", letters) and not re.search(r"[A-Z]", letters):
-                    return [dataclasses.replace(r, text=r.text.upper()) if not r.sup else r for r in part]
-                return part
+            parts = []
+            for part in p.heading_parts or [p.runs]:
+                prev = "".join(r.text for r in parts[-1]).rstrip() if parts else ""
+                nxt = "".join(r.text for r in part).lstrip()
+                if re.search(r"[^\W\d_]-$", prev) and nxt[:1].islower():
+                    # a word hyphenated across heading lines: rejoin instead of breaking the line
+                    head = [dataclasses.replace(r) for r in parts[-1]]
+                    while head and not head[-1].text.strip():
+                        head.pop()
+                    head[-1].text = head[-1].text.rstrip()[:-1]
+                    parts[-1] = head + [dataclasses.replace(part[0], text=part[0].text.lstrip())] + part[1:]
+                else:
+                    parts.append(part)
             parts = [smallcaps(part) for part in parts]
             inner = " <br/>".join(runs_html(part, ignore_bold=True) for part in parts)
             cls = ' class="chapter"' if p.chapter else ""
@@ -995,6 +1087,39 @@ div.img img {{ max-width: 100%; height: auto; }}
     return "\n".join(out)
 
 
+
+def clean_epub_toc(epub, stream):
+    """Calibre copies a heading's text into the TOC verbatim, footnote markers included
+    ("The Ionian Schools.1"). Rewrite those TOC entries without the markers."""
+    # compare letters/digits only, case-blind: Calibre curls quotes, small caps are upper-cased late
+    squash = lambda t: re.sub(r"[\W_]+", "", html.unescape(t)).lower()
+    fixes = {}
+    for p in stream:
+        if p.kind != "h":
+            continue
+        parts = p.heading_parts or [p.runs]
+        if not any(r.sup for part in parts for r in part):
+            continue
+        full = " ".join("".join(r.text for r in part) for part in parts)
+        clean = " ".join("".join(r.text for r in smallcaps(part) if not r.sup).strip() for part in parts)
+        fixes[squash(full)] = html.escape(re.sub(r"\s+", " ", clean).strip(),
+                                                                    quote=False)
+    if not fixes:
+        return
+    def fix(m):
+        new = fixes.get(squash(m.group(2)))
+        return m.group(1) + new + m.group(3) if new else m.group(0)
+    tmp = epub + ".tmp"
+    with zipfile.ZipFile(epub) as zin, zipfile.ZipFile(tmp, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.endswith(".ncx"):
+                data = re.sub(r"(<text>)(.*?)(</text>)", fix, data.decode("utf-8"), flags=re.S).encode("utf-8")
+            elif "nav" in info.filename.lower() and info.filename.endswith((".xhtml", ".html")):
+                data = re.sub(r"(<a\b[^>]*>)([^<]*?)(</a>)", fix, data.decode("utf-8")).encode("utf-8")
+            zout.writestr(info, data)   # keeps each entry's compression (mimetype stays stored, first)
+    os.replace(tmp, epub)
+
 def find_ebook_convert():
     exe = shutil.which("ebook-convert")
     for c in (exe, "/Applications/calibre.app/Contents/MacOS/ebook-convert",
@@ -1008,7 +1133,7 @@ def main():
     ap = argparse.ArgumentParser(description="Convert a PDF into clean, reflowable HTML (for Calibre/Kindle).")
     ap.add_argument("pdf")
     ap.add_argument("-o", "--output", help="output .html (default: next to the PDF)")
-    ap.add_argument("--title"), ap.add_argument("--author"), ap.add_argument("--lang", default="en")
+    ap.add_argument("--title"), ap.add_argument("--author"), ap.add_argument("--lang", help="book language, e.g. en, fr, de-DE (default: the PDF's own language tag, else en)")
     ap.add_argument("--skip-pages", help="1-based pages to ignore, e.g. '1-3,250-260'")
     ap.add_argument("--heading-ratio", type=float, default=1.15,
                     help="text this many times bigger than body text becomes a heading (default 1.15)")
@@ -1030,6 +1155,12 @@ def main():
     args.assets_dir = base + "_files"
 
     conv = Converter(args.pdf, args)
+    if not args.lang:
+        try:
+            tag = conv.doc.xref_get_key(conv.doc.pdf_catalog(), "Lang")[1].strip("()")
+        except Exception:
+            tag = ""
+        args.lang = tag if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", tag) else "en"
     stream = conv.run()
     meta = conv.doc.metadata or {}
     title = args.title or meta.get("title") or os.path.basename(base)
@@ -1089,6 +1220,8 @@ def main():
             if r.returncode != 0:
                 print(r.stdout[-2000:], r.stderr[-2000:], file=sys.stderr)
                 sys.exit(f"ebook-convert failed for {ext}")
+            if ext == "epub":
+                clean_epub_toc(dst, stream)
             print(f"Wrote {dst}")
         shutil.rmtree(tmp, ignore_errors=True)
 

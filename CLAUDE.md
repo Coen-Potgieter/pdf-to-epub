@@ -15,7 +15,7 @@ Send to Kindle takes the EPUB directly). **Do not produce AZW3** unless asked.
 | `tools/pdf2html.py` | the converter (PyMuPDF) — rebuilds paragraphs, headings, chapters, footnotes |
 | `tools/process.py` | pipeline for one PDF: name → convert → EPUB → validate → `report.md` (`--done` moves the PDF) |
 | `tools/validate_epub.py` | structural EPUB checks (XML, links, footnote anchors, manifest, metadata) |
-| `.claude-plugin/`, `skills/convert/` | the installable Claude Code plugin (portable skill using `process.py --out-dir`) — keep it in sync with workflow changes here |
+| `.claude-plugin/`, `skills/convert/` | the installable Claude Code plugin (portable skill using `process.py --out-dir`) — keep it in sync with workflow changes here, and **bump `version` in `plugin.json` on every pushed change**, or installed copies never update |
 
 Requirements: `python3` with `pymupdf`; Calibre at `/Applications/calibre.app` (provides `ebook-convert`).
 
@@ -58,6 +58,8 @@ Requirements: `python3` with `pymupdf`; Calibre at `/Applications/calibre.app` (
 - `--keep-order` if the text order gets scrambled (it sorts single-column pages top-to-bottom by default).
 - `--inline-notes` keep footnotes under their paragraph instead of at chapter end.
 - `--title/--author` (also accepted by `process.py`) when PDF metadata is empty or wrong.
+- `--lang xx` when the book isn't English and the PDF has no language tag (default: the PDF's tag, else `en`).
+- `process.py --inspect` prints metadata, outline, text-layer size and a sample page.
 
 ## Known limitations / where to look in pdf2html.py
 

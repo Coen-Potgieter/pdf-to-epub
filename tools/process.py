@@ -48,8 +48,42 @@ def book_name(pdf, title=None, author=None):
             or re.match(r"(microsoft \w+|untitled)\b.*|.*\.(docx?|rtf|odt|indd|tex|pages)$", title, re.I)):
         title = JUNK.sub("", os.path.splitext(os.path.basename(pdf))[0]).strip()
     name = f"{title} - {author}" if author and author.lower() not in title.lower() else title
-    name = re.sub(r'[\\/:*?"<>|]+', " ", name)
-    return re.sub(r"\s+", " ", name).strip()[:120], title, author
+    return safe_name(name), title, author
+
+
+def safe_name(name):
+    """A file/folder name that can't escape or collide with its parent (never '', '.' or '..')."""
+    name = re.sub(r'[\\/:*?"<>|#%\x00-\x1f]+', " ", name or "")
+    name = re.sub(r"\s+", " ", name).strip().strip(".").strip()[:120]
+    return name or "book"
+
+
+MARKER = ".pdf-to-epub"   # lists the files this tool wrote into an output folder
+
+
+def inspect(pdf):
+    """What to look at before converting: metadata, outline, text layer, a sample page."""
+    doc = fitz.open(pdf)
+    print(f"pages: {doc.page_count}   encrypted: {doc.needs_pass}")
+    if doc.needs_pass:
+        return
+    print("metadata:", {k: v for k, v in (doc.metadata or {}).items() if v})
+    try:
+        lang = doc.xref_get_key(doc.pdf_catalog(), "Lang")[1]
+        print("language tag:", lang.strip("()") if lang != "null" else "none")
+    except Exception:
+        pass
+    toc = doc.get_toc()
+    print(f"outline: {len(toc)} entries")
+    for lvl, t, pg in toc[:40]:
+        print(f"  {'  ' * (lvl - 1)}{t}  (p. {pg})")
+    sample = range(min(doc.page_count, 30))
+    chars = sum(len(doc[i].get_text().strip()) for i in sample)
+    print(f"text layer: {chars} characters on the first {len(sample)} pages"
+          + ("  <- probably a scan: run OCR first (ocrmypdf in.pdf out.pdf)" if chars < 200 * len(sample) / 10 else ""))
+    n = min(10, doc.page_count - 1)
+    print(f"--- page {n + 1} text ---")
+    print(doc[n].get_text()[:1500])
 
 
 def quality_report(html_path, convert_log, val):
@@ -89,6 +123,11 @@ def quality_report(html_path, convert_log, val):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):      # reports contain non-ASCII (Windows consoles)
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     argv = sys.argv[1:]
     extra = []
     if "--" in argv:
@@ -98,6 +137,8 @@ def main():
     ap.add_argument("pdf", nargs="?")
     ap.add_argument("--out-dir", help="folder to put <Book>/ in (default: output/ in this repo)")
     ap.add_argument("--check", action="store_true", help="only check that the requirements are installed")
+    ap.add_argument("--inspect", action="store_true",
+                    help="only print the PDF's page count, metadata, outline and sample text")
     ap.add_argument("--title")
     ap.add_argument("--author")
     ap.add_argument("--name", help="override the output folder / file name")
@@ -115,19 +156,43 @@ def main():
     if not find_ebook_convert():
         sys.exit("Calibre's ebook-convert not found: install Calibre from https://calibre-ebook.com")
 
-    pdf = os.path.abspath(args.pdf)
-    name, title, author = book_name(pdf, args.title, args.author)
-    name = args.name or name
-    outdir = os.path.join(os.path.abspath(os.path.expanduser(args.out_dir)) if args.out_dir
-                          else os.path.join(ROOT, "output"), name)
-    if os.path.isdir(outdir):
-        # re-runs start clean - but only wipe a folder this script made (it has our report.md)
-        if os.path.exists(os.path.join(outdir, "report.md")):
-            shutil.rmtree(outdir)
+    pdf = os.path.abspath(os.path.expanduser(args.pdf))
+    if not os.path.isfile(pdf):
+        sys.exit(f"No such PDF: {pdf}")
+    if args.inspect:
+        inspect(pdf)
+        return
+    if args.done and not os.path.isdir(os.path.join(ROOT, ".git")):
+        sys.exit("--done only works in a clone of the pdf-to-epub repo (it moves the PDF to its processed/ folder).")
+    try:
+        name, title, author = book_name(pdf, args.title, args.author)
+    except Exception as e:
+        sys.exit(f"Can't open {pdf}: {e}")
+    name = safe_name(args.name) if args.name else name
+    base = os.path.abspath(os.path.expanduser(args.out_dir)) if args.out_dir else os.path.join(ROOT, "output")
+    outdir = os.path.join(base, name)
+    created = not os.path.isdir(outdir)
+    if not created:
+        # re-runs start clean, but only remove files this tool wrote (listed in its marker)
+        marker = os.path.join(outdir, MARKER)
+        if os.path.isfile(marker):
+            with open(marker, encoding="utf-8") as f:
+                for entry in f.read().splitlines():
+                    path = os.path.join(outdir, entry)
+                    if (not entry or entry in (".", "..") or os.path.dirname(entry)
+                            or os.path.realpath(path) == os.path.realpath(pdf)):
+                        continue   # only plain names inside this folder, never the input PDF
+                    if os.path.isdir(path):
+                        shutil.rmtree(path)
+                    elif os.path.exists(path):
+                        os.remove(path)
         elif os.listdir(outdir):
             sys.exit(f"{outdir} already exists and wasn't made by this tool; use --name or --out-dir")
     os.makedirs(outdir, exist_ok=True)
     html_out = os.path.join(outdir, name + ".html")
+    outputs = [name + ".html", name + "_files", name + ".epub", "report.md", MARKER]
+    with open(os.path.join(outdir, MARKER), "w", encoding="utf-8") as f:
+        f.write("\n".join(outputs) + "\n")
 
     cmd = [sys.executable, os.path.join(TOOLS, "pdf2html.py"), pdf, "-o", html_out, "--epub", "--debug"]
     if title:
@@ -136,10 +201,12 @@ def main():
         cmd += ["--author", author]
     cmd += extra
     print("$", " ".join(repr(c) if " " in c else c for c in cmd))
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    log = (r.stdout + r.stderr).replace(ROOT + "/", "")
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    log = (r.stdout + r.stderr).replace(ROOT + os.sep, "")
     print(log)
     if r.returncode != 0:
+        if created:
+            shutil.rmtree(outdir, ignore_errors=True)
         sys.exit("conversion failed")
 
     epub = os.path.join(outdir, name + ".epub")

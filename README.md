@@ -97,3 +97,7 @@ conversion looks like.
 - Two-column body text and sidebars don't reflow well; tables and charts come through as images.
 - Display equations come out as plain text fragments rather than typeset math.
 - Notes keyed to printed page numbers (rather than superscript markers) can't be linked.
+
+## License
+
+[AGPL-3.0-or-later](LICENSE), matching [PyMuPDF](https://pymupdf.readthedocs.io/), which the converter is built on.

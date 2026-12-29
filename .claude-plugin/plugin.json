@@ -9,5 +9,14 @@
   },
   "homepage": "https://github.com/Coen-Potgieter/pdf-to-epub",
   "repository": "https://github.com/Coen-Potgieter/pdf-to-epub",
-  "keywords": ["pdf", "epub", "ebook", "kindle", "e-reader", "calibre", "convert"]
+  "license": "AGPL-3.0-or-later",
+  "keywords": [
+    "pdf",
+    "epub",
+    "ebook",
+    "kindle",
+    "e-reader",
+    "calibre",
+    "convert"
+  ]
 }

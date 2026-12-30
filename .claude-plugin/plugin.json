@@ -1,7 +1,7 @@
 {
   "name": "pdf-to-epub",
   "displayName": "PDF to EPUB",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Turn PDF books into real, reflowable EPUBs: rebuilds paragraphs, chapters and a nested TOC, links footnotes both ways, keeps images and vector figures, removes running headers and page numbers, and validates the result. Claude reviews the output and tunes the conversion.",
   "author": {
     "name": "Coen Potgieter",

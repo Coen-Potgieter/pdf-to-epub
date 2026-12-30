@@ -198,6 +198,15 @@ def main():
                     shutil.rmtree(path)
                 else:
                     os.remove(path)    # files and symlinks (a link is removed, never its target)
+        elif set(os.listdir(outdir)) <= {name + ".html", name + "_files", name + ".epub", "report.md"} \
+                and os.path.exists(os.path.join(outdir, "report.md")):
+            # output from before the marker existed: exactly our own files, nothing else
+            for entry in os.listdir(outdir):
+                path = os.path.join(outdir, entry)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
         elif os.listdir(outdir):
             sys.exit(f"{outdir} already exists and wasn't made by this tool; use --name or --out-dir")
     os.makedirs(outdir, exist_ok=True)
